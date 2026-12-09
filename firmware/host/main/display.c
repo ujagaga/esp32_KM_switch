@@ -20,9 +20,12 @@
 #define LCD_H       320
 #define LCD_X_GAP   34      // 172-column panel sits in the middle of the ST7789's 240 columns
 
-#define MAX_LIST    9
+// Target list: one row per online target, the selected one framed. Rows that don't fit are not shown.
+#define LIST_ROWS   4
+#define LIST_Y      158
+#define LIST_PITCH  32
 
-static lv_obj_t *lbl_index, *lbl_name, *lbl_status, *lbl_list;
+static lv_obj_t *lbl_index, *lbl_name, *lbl_status, *rows[LIST_ROWS];
 
 static const char *chip_name(uint8_t chip)
 {
@@ -105,8 +108,25 @@ void display_init(void)
     lv_obj_set_style_text_font(lbl_status, &lv_font_montserrat_20, 0);
     lv_obj_align(lbl_status, LV_ALIGN_TOP_MID, 0, 124);
 
-    lbl_list = lv_label_create(scr);
-    lv_obj_align(lbl_list, LV_ALIGN_TOP_LEFT, 8, 166);
+    for (int i = 0; i < LIST_ROWS; i++) {
+        rows[i] = lv_label_create(scr);
+        lv_obj_set_width(rows[i], LCD_W - 12);
+        lv_obj_set_pos(rows[i], 6, LIST_Y + i * LIST_PITCH);
+        lv_label_set_long_mode(rows[i], LV_LABEL_LONG_MODE_CLIP);   // truncate long names
+        lv_obj_set_style_text_font(rows[i], &lv_font_montserrat_16, 0);
+        lv_obj_set_style_pad_all(rows[i], 4, 0);
+        lv_obj_set_style_radius(rows[i], 4, 0);
+        // Border always 1 px, only visible on the selected row, so rows don't shift.
+        lv_obj_set_style_border_width(rows[i], 1, 0);
+        lv_obj_set_style_border_color(rows[i], lv_palette_main(LV_PALETTE_GREY), 0);
+        lv_obj_set_style_border_opa(rows[i], LV_OPA_TRANSP, 0);
+        lv_obj_add_flag(rows[i], LV_OBJ_FLAG_HIDDEN);
+    }
+
+    lv_obj_t *hint = lv_label_create(scr);
+    lv_label_set_text(hint, "ScrollLock to switch");
+    lv_obj_set_style_text_color(hint, lv_palette_main(LV_PALETTE_GREY), 0);
+    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -6);
     lvgl_port_unlock();
 
     display_show(NULL, 0, -1);
@@ -114,22 +134,33 @@ void display_init(void)
 
 void display_show(const display_client_t *clients, int count, int selected)
 {
-    char list[MAX_LIST * 24] = "";
-    size_t pos = 0;
-
-    for (int i = 0; i < count && i < MAX_LIST; i++) {
-        const uint8_t *m = clients[i].mac;
-        if (clients[i].chip == DISPLAY_CHIP_BLE) {
-            pos += snprintf(list + pos, sizeof(list) - pos, "%s%d BLE %s\n",
-                            i == selected ? ">" : "  ", i + 1, clients[i].online ? "on" : "off");
+    lvgl_port_lock(0);
+    // Online targets only; "no device" when none is online.
+    int row = 0;
+    for (int i = 0; i < count && row < LIST_ROWS; i++) {
+        if (!clients[i].online) {
             continue;
         }
-        pos += snprintf(list + pos, sizeof(list) - pos, "%s%d %s %02x%02x%02x %s\n",
-                        i == selected ? ">" : "  ", i + 1, chip_name(clients[i].chip),
-                        m[3], m[4], m[5], clients[i].online ? "on" : "off");
+        const uint8_t *m = clients[i].mac;
+        if (clients[i].chip == DISPLAY_CHIP_BLE) {
+            lv_label_set_text(rows[row], "BLE");
+        } else {
+            lv_label_set_text_fmt(rows[row], "%s %02x%02x%02x", chip_name(clients[i].chip), m[3], m[4], m[5]);
+        }
+        lv_obj_set_style_border_opa(rows[row], i == selected ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        lv_obj_remove_flag(rows[row], LV_OBJ_FLAG_HIDDEN);
+        row++;
+    }
+    if (row == 0) {
+        lv_label_set_text(rows[0], "no device");
+        lv_obj_set_style_border_opa(rows[0], LV_OPA_TRANSP, 0);
+        lv_obj_remove_flag(rows[0], LV_OBJ_FLAG_HIDDEN);
+        row = 1;
+    }
+    for (; row < LIST_ROWS; row++) {
+        lv_obj_add_flag(rows[row], LV_OBJ_FLAG_HIDDEN);
     }
 
-    lvgl_port_lock(0);
     if (selected < 0) {
         lv_label_set_text(lbl_index, "-");
         lv_label_set_text(lbl_name, "no client");
@@ -146,6 +177,5 @@ void display_show(const display_client_t *clients, int count, int selected)
         lv_label_set_text(lbl_status, c->online ? "online" : "offline");
         lv_obj_set_style_text_color(lbl_status, lv_palette_main(c->online ? LV_PALETTE_GREEN : LV_PALETTE_RED), 0);
     }
-    lv_label_set_text(lbl_list, list);
     lvgl_port_unlock();
 }

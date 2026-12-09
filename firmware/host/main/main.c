@@ -1,6 +1,6 @@
 // Host: USB host for a keyboard + mouse (through a hub). Forwards their reports to the selected
 // target: the BLE computer, or a client dongle over ESP-NOW. The LCD shows the selection.
-// BOOT short press: next online target. BOOT held 3 s: forget BLE bonds and drop the BLE computer.
+// BOOT short press or Scroll Lock: next online target. BOOT held 3 s: forget BLE bonds and drop the BLE computer.
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -228,10 +228,26 @@ static void control_task(void *arg)
 
 static void keyboard_report(const uint8_t *data, size_t len)
 {
+    static bool scroll_lock_down;
+    uint8_t report[8];
+    bool scroll_lock = false;
+
     if (len < sizeof(hid_keyboard_input_report_boot_t)) {
         return;
     }
-    send_selected(KM_MSG_KEYBOARD, data, 8);
+    // Scroll Lock switches target and is not forwarded.
+    memcpy(report, data, 8);
+    for (int i = 2; i < 8; i++) {
+        if (report[i] == HID_KEY_SCROLL_LOCK) {
+            report[i] = 0;
+            scroll_lock = true;
+        }
+    }
+    if (scroll_lock && !scroll_lock_down) {
+        select_next();
+    }
+    scroll_lock_down = scroll_lock;
+    send_selected(KM_MSG_KEYBOARD, report, 8);
 }
 
 static void mouse_report(const uint8_t *data, size_t len)

@@ -1,6 +1,6 @@
 # ESP32 KM Switch
 
-One USB keyboard + mouse shared between several computers. An ESP32-S3 with an LCD reads them as a **USB host** and sends their input to the selected computer: over **BLE** to one connected computer, or over **ESP-NOW** to an ESP32-S2/S3 USB dongle plugged into each other computer. The BOOT button switches computers.
+One USB keyboard + mouse shared between several computers. An ESP32-S3 with an LCD reads them as a **USB host** and sends their input to the selected computer: over **BLE** to one connected computer, or over **ESP-NOW** to an ESP32-S2/S3 USB dongle plugged into each other computer. Scroll Lock or the BOOT button switches computers.
 
 ## Hardware
 
@@ -48,7 +48,8 @@ PORT=/dev/ttyACM1 tools/build_host.sh upload   # other port (default /dev/ttyACM
 - The first build generates `firmware/common/km_link/km_key.h`, a random 16-byte key (git-ignored). Build all devices from the same checkout so they share it.
 - Beacons (1 s) carry an HMAC of the key, so only devices with the key are paired. HID data is ESP-NOW-encrypted unicast. Wi-Fi channel 1 fixed.
 - Target 1 is the BLE computer, then the clients, numbered by MAC address (stable). The selected target is stored in NVS.
-- BOOT short press: next online target. BOOT held 3 s: forget all BLE bonds and disconnect the BLE computer.
+- LCD: number, name and status of the selected target; below it the online targets (selected one framed, up to 4 rows, "no device" if none).
+- BOOT short press or Scroll Lock: next online target (Scroll Lock is not forwarded). BOOT held 3 s: forget all BLE bonds and disconnect the BLE computer.
 - BLE: any computer can pair and connect ("Just Works", no PIN). It keeps the link until it disconnects; then the device advertises again and the next computer may connect.
 - BLE and ESP-NOW share the radio (software coexistence); expect a few ms extra latency.
 - A client releases all keys/buttons if the host is silent for 1.5 s. On the S2 board (nanoUART-W1) the LED on GPIO17 is lit while that client is selected.

@@ -4,6 +4,7 @@ CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 # USB host through a hub (keyboard + mouse); logs on UART0 (GPIO43 TX / GPIO44 RX)
 CONFIG_USB_HOST_HUBS_SUPPORTED=y
 CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_LV_FONT_MONTSERRAT_16=y
 CONFIG_LV_FONT_MONTSERRAT_20=y
 CONFIG_LV_FONT_MONTSERRAT_48=y
 # BLE HID to one bonded computer, alongside ESP-NOW (radio shared by software coexistence)
