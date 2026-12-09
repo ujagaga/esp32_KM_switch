@@ -1,50 +1,16 @@
 # ESP32 KM Switch
 
-ESP32-S3 firmware that acts as a **USB host** for a keyboard/mouse (or a combo receiver) and re-exposes them to computers as a **Bluetooth LE keyboard + mouse**, so switching between computers is done in software instead of re-plugging cables.
-
-## Status
-
-- ESP-IDF project skeleton only: `main/main.c` logs one line.
-- Not built yet: ESP-IDF was not installed on the first machine.
-- Next steps: install ESP-IDF, build and flash the skeleton, then add USB host HID input and BLE HID output.
+One USB keyboard + mouse shared between several computers. An ESP32-S3 with an LCD reads them as a **USB host** and sends their input to the selected computer: over **BLE** to one connected computer, or over **ESP-NOW** to an ESP32-S2/S3 USB dongle plugged into each other computer. The BOOT button switches computers.
 
 ## Hardware
 
-**Board:** ESP32-S3 SuperMini (see `Schematic.png`).
-
-Values reported by `esptool` for the board in use:
-
-| Item    | Value                                    |
-|---------|------------------------------------------|
-| Chip    | ESP32-S3 (QFN56) rev v0.2 → ESP32-S3FH4R2 |
-| Flash   | 4 MB embedded, quad, 3.3 V               |
-| PSRAM   | 2 MB embedded, quad (currently unused)   |
-| Radio   | Wi-Fi + BT 5 **LE only** (no Classic BT) |
-
-### USB host wiring
-
-- The ESP32-S3 has one USB OTG full-speed controller. Its PHY is fixed to **GPIO19 (D−) / GPIO20 (D+)** and **cannot be remapped** to other GPIOs.
-- On the SuperMini these pins go straight to the USB-C connector. Connect the keyboard/mouse to the USB-C port through a USB-C → USB-A OTG adapter.
-- Bit-banged software USB host on arbitrary pins exists, but it supports low-speed only and is fragile. It is not used here.
-
-### Consequences
-
-- **No USB serial console in host mode.** USB-Serial/JTAG shares the same PHY. For logs, use UART0 (**GPIO43 TX / GPIO44 RX**) with a USB-UART adapter.
-- **Reflashing:** unplug the peripheral, hold **BOOT**, press **RESET**, then connect USB-C to the PC.
-- **Power:** in host mode the board must supply 5 V on VBUS to the peripheral. Power the board through the **5V** pin.
-  - ⚠️ Check this before wiring: the part next to the 5V/GND pads looks like a diode from USB VBUS to 5V. If it is, 5 V fed into the 5V pin will **not** reach the USB-C VBUS, and the peripheral will get no power.
-  - Measure continuity between the 5V pin and VBUS in both directions.
-  - If it is a diode, bridge it or feed the peripheral 5 V separately.
-- **Bluetooth is BLE only.** The device will be a BLE HID (HID-over-GATT) device. This is supported by current Windows, macOS, Linux, Android and iOS.
-- **One port:**
-  - A single combo receiver (e.g. Logitech Unifying) works directly. It is one USB device with several HID interfaces.
-  - A separate keyboard and mouse need a USB hub. ESP-IDF hub support is recent; check that the installed IDF version supports it (`CONFIG_USB_HOST_HUBS_SUPPORTED`).
+- **Host:** ESP32-S3-LCD-1.47 (ESP32-S3R8, 16 MB flash, 8 MB PSRAM, ST7789 172x320). Its male USB-A plug connects through a USB-A female-to-female adapter to a USB hub with the keyboard and mouse. The 5 V supply feeds both the hub and the board.
+- **Clients:** any ESP32-S3 or ESP32-S2 board with native USB (e.g. S2 Mini). ESP32-C3/C6 cannot be used (no USB OTG).
+- USB is used by the application on every board, so logs go to UART0 (GPIO43 TX / GPIO44 RX). To flash: hold BOOT, press RST, connect USB.
 
 ## Software
 
-**Framework:** ESP-IDF, chosen over Arduino because it has:
-- the official USB Host HID driver (`usb_host_hid` component)
-- BLE HID device examples
+ESP-IDF v5.5 (`usb_host_hid`, `esp_tinyusb`, `esp_lvgl_port` from the component registry).
 
 ### Install ESP-IDF
 
@@ -56,24 +22,48 @@ git clone -b <latest-stable-tag> --recursive https://github.com/espressif/esp-id
 cd esp-idf && ./install.sh esp32s3
 ```
 
-### Build and flash
+## Firmware
+
+The host forwards keyboard/mouse reports over ESP-NOW to a USB dongle ("client") plugged into each computer, or over BLE to one connected computer. The clients appear as ordinary USB boot keyboard + mouse, so they work without drivers, also in BIOS/UEFI.
+
+| Folder                    | Board                                   | Role |
+|---------------------------|-----------------------------------------|------|
+| `firmware/host`           | ESP32-S3-LCD-1.47 (16 MB, ST7789 LCD)   | USB host for a hub with keyboard + mouse; sends to one BLE computer or a client dongle; LCD shows the target |
+| `firmware/client_s3`      | any ESP32-S3                            | USB HID dongle |
+| `firmware/client_s2`      | any ESP32-S2 (e.g. S2 Mini)             | USB HID dongle |
+| `firmware/log_receiver`  | ESP32-S3 SuperMini                      | Prints the host's log (sent over ESP-NOW) on its USB port |
+| `firmware/common/km_link` | —                                       | ESP-NOW link shared by all |
+| `firmware/common/km_client` | —                                     | client code shared by S2/S3 |
 
 ```sh
-tools/build.sh            # compile
-tools/build.sh upload     # compile and flash (default port /dev/ttyACM0)
-PORT=/dev/ttyACM1 tools/build.sh upload
+tools/build_host.sh [upload]
+tools/build_client_s3.sh [upload]
+tools/build_client_s2.sh [upload]
+tools/build_log_receiver.sh [upload]
+PORT=/dev/ttyACM1 tools/build_host.sh upload   # other port (default /dev/ttyACM0)
 ```
 
-If `idf.py` is not on `PATH`, the script sources `$IDF_PATH/export.sh`. `IDF_PATH` defaults to `~/esp/esp-idf`.
+`upload` does not reset the board: put it in download mode first (hold BOOT, press RST), and press RST after flashing.
 
-To view logs over USB, run `idf.py -p /dev/ttyACM0 monitor`. This only works until USB host mode is enabled; after that, use UART0.
+- The first build generates `firmware/common/km_link/km_key.h`, a random 16-byte key (git-ignored). Build all devices from the same checkout so they share it.
+- Beacons (1 s) carry an HMAC of the key, so only devices with the key are paired. HID data is ESP-NOW-encrypted unicast. Wi-Fi channel 1 fixed.
+- Target 1 is the BLE computer, then the clients, numbered by MAC address (stable). The selected target is stored in NVS.
+- BOOT short press: next online target. BOOT held 3 s: forget all BLE bonds and disconnect the BLE computer.
+- BLE: any computer can pair and connect ("Just Works", no PIN). It keeps the link until it disconnects; then the device advertises again and the next computer may connect.
+- BLE and ESP-NOW share the radio (software coexistence); expect a few ms extra latency.
+- A client releases all keys/buttons if the host is silent for 1.5 s. On the S2 board (nanoUART-W1) the LED on GPIO17 is lit while that client is selected.
+- Media keys (Consumer Control) are forwarded. Keyboards are left in report protocol, because some disable their media-key interface in boot protocol; keyboards whose report protocol is not the 8-byte boot layout (N-key rollover) are not supported.
+- Host and clients use their USB port, so their logs go to UART0 (GPIO43 TX). The host also sends its log over ESP-NOW to the log receiver, which prints it on its USB port (`/dev/ttyACM*`); the host keeps up to 4 KB until a receiver appears.
 
 ## Layout
 
 ```
-CMakeLists.txt        ESP-IDF project file
-main/                 application component (main.c)
-sdkconfig.defaults    target esp32s3, 4 MB flash
-tools/build.sh        build / flash wrapper around idf.py
-Schematic.png         SuperMini pinout with OTG/power notes
+firmware/host            host firmware (ESP32-S3-LCD-1.47)
+firmware/client_s3       client dongle, ESP32-S3
+firmware/client_s2       client dongle, ESP32-S2
+firmware/log_receiver    host log over ESP-NOW (S3 SuperMini)
+firmware/common          shared components (km_link, km_client)
+tools/build_*.sh         build / flash each firmware (via tools/fw_build.sh)
+tools/connect.sh         Linux: pair, trust and connect the BLE device (bluetoothctl)
+tools/disconnect.sh      Linux: release the BLE device
 ```

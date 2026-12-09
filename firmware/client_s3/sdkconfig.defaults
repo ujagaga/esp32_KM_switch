@@ -1,0 +1,6 @@
+CONFIG_IDF_TARGET="esp32s3"
+# 4 MB is the smallest flash on common S3 boards; the app is far smaller.
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+# TinyUSB takes the USB PHY: logs go to UART0 (GPIO43 TX)
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_TINYUSB_HID_COUNT=3
