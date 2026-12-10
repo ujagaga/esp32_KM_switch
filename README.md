@@ -1,12 +1,15 @@
 # ESP32 KM Switch
 
-One USB keyboard + mouse shared between several computers. An ESP32-S3 with an LCD reads them as a **USB host** and sends their input to the selected computer: over **BLE** to one connected computer, or over **ESP-NOW** to an ESP32-S2/S3 USB dongle plugged into each other computer. Scroll Lock or the BOOT button switches computers.
+One USB keyboard + mouse shared between several computers. An ESP32-S3 with an LCD reads them as a **USB host** and sends their input to the selected computer: over **BLE** to one connected computer, or over **ESP-NOW** to an ESP32-S2/S3 USB dongle plugged into each other computer. Scroll Lock on keyboard or the BOOT button on host ESP32 switches computers.
 
 ## Hardware
 
 - **Host:** ESP32-S3-LCD-1.47 (ESP32-S3R8, 16 MB flash, 8 MB PSRAM, ST7789 172x320). Its male USB-A plug connects through a USB-A female-to-female adapter to a USB hub with the keyboard and mouse. The 5 V supply feeds both the hub and the board.
 - **Clients:** any ESP32-S3 or ESP32-S2 board with native USB (e.g. S2 Mini). ESP32-C3/C6 cannot be used (no USB OTG).
 - USB is used by the application on every board, so logs go to UART0 (GPIO43 TX / GPIO44 RX). To flash: hold BOOT, press RST, connect USB.
+
+I used a USB HUB 2.0 and instead of the USB cable, soldered a female USB-A connector so the ESP32-S3 plugs in directly. Soldered a USB cable power lines to hub so it poweres all connected devices via any 5V source (phone charger).
+Alternatively to avoid soldering, you can use an ESP32-S3 with 2 USB-C connectors, a USB-C female to female adapter and a USB-C hub. That would give you a way to power the ESP32-S3 host via programming USB-C connector and use the remaining OTG connector as host for the USB hub. For this you would have to adapt the code depending on whether the ESP32-S3 has an LCD and what is its resolution, but AI does this easilly. I built this project in an evening with Claude code, so adapting to a different hardware should not be a problem.
 
 ## Software
 
