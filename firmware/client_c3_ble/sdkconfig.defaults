@@ -1,0 +1,12 @@
+# Any ESP32-C3 (e.g. SuperMini): BLE keyboard + mouse for one computer, fed by the host over ESP-NOW
+CONFIG_IDF_TARGET="esp32c3"
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+# Wi-Fi + Bluedroid do not fit the default 1 MB app partition
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+# Logs on the board's USB port (USB Serial/JTAG)
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+# BLE HID alongside ESP-NOW (radio shared by software coexistence), as on the host
+CONFIG_BT_ENABLED=y
+CONFIG_BT_BLUEDROID_ENABLED=y
+CONFIG_BT_BLE_ENABLED=y
+CONFIG_BT_BLE_42_FEATURES_SUPPORTED=y

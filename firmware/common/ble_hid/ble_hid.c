@@ -11,7 +11,6 @@
 #include "esp_hidd_gatts.h"
 #include "ble_hid.h"
 
-#define DEVICE_NAME     "ESP32 KM Switch"
 #define REPORT_ID_KBD   1
 #define REPORT_ID_MOUSE 2
 #define REPORT_ID_CONSUMER 3
@@ -19,6 +18,7 @@
 
 static const char *TAG = "ble_hid";
 
+static const char *device_name;
 static esp_hidd_dev_t *hid_dev;
 static volatile bool connected;
 
@@ -49,7 +49,6 @@ static esp_hid_device_config_t hid_config = {
     .vendor_id         = 0x16C0,
     .product_id        = 0x05DF,
     .version           = 0x0100,
-    .device_name       = DEVICE_NAME,
     .manufacturer_name = "Espressif",
     .serial_number     = "0001",
     .report_maps       = report_maps,
@@ -103,7 +102,7 @@ static void hidd_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
 {
     switch ((esp_hidd_event_t)id) {
     case ESP_HIDD_START_EVENT:
-        ESP_LOGI(TAG, "advertising as \"%s\"", DEVICE_NAME);
+        ESP_LOGI(TAG, "advertising as \"%s\"", device_name);
         adv_start();
         break;
     case ESP_HIDD_CONNECT_EVENT:
@@ -144,14 +143,16 @@ static void gap_init(void)
         .p_service_uuid   = hid_service_uuid128,
         .flag             = ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT,
     };
-    ESP_ERROR_CHECK(esp_ble_gap_set_device_name(DEVICE_NAME));
+    ESP_ERROR_CHECK(esp_ble_gap_set_device_name(device_name));
     ESP_ERROR_CHECK(esp_ble_gap_config_adv_data(&adv_data));
 }
 
-void ble_hid_init(void)
+void ble_hid_init(const char *name)
 {
     esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
 
+    device_name = name;
+    hid_config.device_name = name;
     ESP_ERROR_CHECK(esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT));
     ESP_ERROR_CHECK(esp_bt_controller_init(&bt_cfg));
     ESP_ERROR_CHECK(esp_bt_controller_enable(ESP_BT_MODE_BLE));

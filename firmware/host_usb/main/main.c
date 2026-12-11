@@ -414,7 +414,7 @@ void app_main(void)
     display_init();
     km_link_init(KM_ROLE_HOST, rx_cb);   // also initialises NVS, needed for BLE bonds
     load_selected();
-    ble_hid_init();
+    ble_hid_init("ESP32 KM Switch");
     xTaskCreate(control_task, "control", 4096, NULL, 4, NULL);
 
     hid_device_queue = xQueueCreate(10, sizeof(hid_device_event_t));

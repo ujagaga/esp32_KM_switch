@@ -29,7 +29,7 @@ static lv_obj_t *lbl_index, *lbl_name, *lbl_status, *rows[LIST_ROWS];
 
 static const char *chip_name(uint8_t chip)
 {
-    return chip == CHIP_ESP32S2 ? "S2" : chip == CHIP_ESP32S3 ? "S3" : chip == DISPLAY_CHIP_BLE ? "BLE" : "??";
+    return chip == CHIP_ESP32S2 ? "S2" : chip == CHIP_ESP32S3 ? "S3" : chip == CHIP_ESP32C3 ? "C3" : chip == DISPLAY_CHIP_BLE ? "BLE" : "??";
 }
 
 void display_init(void)

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Shared by tools/build_host.sh, tools/build_client_s3.sh, tools/build_client_s2.sh.
+# Shared by tools/build_host_usb.sh, tools/build_client_s3_usb.sh, tools/build_client_s2_usb.sh.
 #
 #   tools/fw_build.sh <firmware dir> [upload]
 #
