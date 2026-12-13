@@ -7,7 +7,7 @@
 
 typedef struct {
     uint8_t mac[6];
-    uint8_t chip;       // esp_chip_model_t, or DISPLAY_CHIP_BLE for the BLE computer
+    uint8_t chip;       // esp_chip_model_t, or DISPLAY_CHIP_BLE for a BLE computer
     bool online;
 } display_client_t;
 

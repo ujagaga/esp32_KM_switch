@@ -1,6 +1,6 @@
 // ST7789 172x320 on the ESP32-S3-LCD-1.47 board, drawn with LVGL.
 #include <stdio.h>
-#include "driver/gpio.h"
+#include "driver/ledc.h"
 #include "driver/spi_master.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
@@ -16,6 +16,7 @@
 #define PIN_DC      41
 #define PIN_RST     39
 #define PIN_BL      48
+#define BL_DUTY_PCT 50      // backlight brightness; kept at 50% or less so the board does not overheat
 #define LCD_W       172
 #define LCD_H       320
 #define LCD_X_GAP   34      // 172-column panel sits in the middle of the ST7789's 240 columns
@@ -34,9 +35,23 @@ static const char *chip_name(uint8_t chip)
 
 void display_init(void)
 {
-    gpio_config_t bl = { .pin_bit_mask = 1ULL << PIN_BL, .mode = GPIO_MODE_OUTPUT };
-    ESP_ERROR_CHECK(gpio_config(&bl));
-    gpio_set_level(PIN_BL, 1);
+    // Backlight PWM (active high).
+    const ledc_timer_config_t bl_timer = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .duty_resolution = LEDC_TIMER_10_BIT,
+        .timer_num = LEDC_TIMER_0,
+        .freq_hz = 5000,
+        .clk_cfg = LEDC_AUTO_CLK,
+    };
+    ESP_ERROR_CHECK(ledc_timer_config(&bl_timer));
+    const ledc_channel_config_t bl = {
+        .gpio_num = PIN_BL,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = LEDC_CHANNEL_0,
+        .timer_sel = LEDC_TIMER_0,
+        .duty = (1 << 10) * BL_DUTY_PCT / 100,
+    };
+    ESP_ERROR_CHECK(ledc_channel_config(&bl));
 
     const spi_bus_config_t bus = {
         .sclk_io_num = PIN_SCLK,
@@ -142,11 +157,7 @@ void display_show(const display_client_t *clients, int count, int selected)
             continue;
         }
         const uint8_t *m = clients[i].mac;
-        if (clients[i].chip == DISPLAY_CHIP_BLE) {
-            lv_label_set_text(rows[row], "BLE");
-        } else {
-            lv_label_set_text_fmt(rows[row], "%s %02x%02x%02x", chip_name(clients[i].chip), m[3], m[4], m[5]);
-        }
+        lv_label_set_text_fmt(rows[row], "%s %02x%02x%02x", chip_name(clients[i].chip), m[3], m[4], m[5]);
         lv_obj_set_style_border_opa(rows[row], i == selected ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
         lv_obj_remove_flag(rows[row], LV_OBJ_FLAG_HIDDEN);
         row++;
@@ -169,11 +180,7 @@ void display_show(const display_client_t *clients, int count, int selected)
     } else {
         const display_client_t *c = &clients[selected];
         lv_label_set_text_fmt(lbl_index, "%d", selected + 1);
-        if (c->chip == DISPLAY_CHIP_BLE) {
-            lv_label_set_text(lbl_name, "BLE");
-        } else {
-            lv_label_set_text_fmt(lbl_name, "%s %02x%02x%02x", chip_name(c->chip), c->mac[3], c->mac[4], c->mac[5]);
-        }
+        lv_label_set_text_fmt(lbl_name, "%s %02x%02x%02x", chip_name(c->chip), c->mac[3], c->mac[4], c->mac[5]);
         lv_label_set_text(lbl_status, c->online ? "online" : "offline");
         lv_obj_set_style_text_color(lbl_status, lv_palette_main(c->online ? LV_PALETTE_GREEN : LV_PALETTE_RED), 0);
     }

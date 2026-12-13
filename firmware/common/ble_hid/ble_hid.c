@@ -7,20 +7,15 @@
 #include "esp_bt_main.h"
 #include "esp_gap_ble_api.h"
 #include "esp_gatts_api.h"
-#include "esp_hidd.h"
-#include "esp_hidd_gatts.h"
 #include "ble_hid.h"
 
 #define REPORT_ID_KBD   1
 #define REPORT_ID_MOUSE 2
 #define REPORT_ID_CONSUMER 3
 #define MOUSE_PERIOD_MS 8   // USB mice report up to every 1 ms; BLE sends one report per connection event
+#define MAX_LINKS       4   // CONFIG_BT_ACL_CONNECTIONS default
 
 static const char *TAG = "ble_hid";
-
-static const char *device_name;
-static esp_hidd_dev_t *hid_dev;
-static volatile bool connected;
 
 static const uint8_t report_map[] = {
     // Keyboard, report ID 1: modifiers, reserved, 6 key codes (same layout as USB boot report)
@@ -41,24 +36,111 @@ static const uint8_t report_map[] = {
     0xC0,
 };
 
-static esp_hid_raw_report_map_t report_maps[] = {
-    { .data = report_map, .len = sizeof(report_map) },
+// GATT database: Battery, Device Information and HID services (HID over GATT profile).
+// Values are answered by the stack (auto response). Notifications are sent to one connection
+// only, so each computer sees input only while it is selected.
+static const uint16_t uuid_primary = ESP_GATT_UUID_PRI_SERVICE;
+static const uint16_t uuid_char = ESP_GATT_UUID_CHAR_DECLARE;
+static const uint16_t uuid_cccd = ESP_GATT_UUID_CHAR_CLIENT_CONFIG;
+static const uint16_t uuid_bas = ESP_GATT_UUID_BATTERY_SERVICE_SVC;
+static const uint16_t uuid_bat_level = ESP_GATT_UUID_BATTERY_LEVEL;
+static const uint16_t uuid_dis = ESP_GATT_UUID_DEVICE_INFO_SVC;
+static const uint16_t uuid_pnp_id = ESP_GATT_UUID_PNP_ID;
+static const uint16_t uuid_hid = ESP_GATT_UUID_HID_SVC;
+static const uint16_t uuid_hid_info = ESP_GATT_UUID_HID_INFORMATION;
+static const uint16_t uuid_hid_ctrl = ESP_GATT_UUID_HID_CONTROL_POINT;
+static const uint16_t uuid_proto_mode = ESP_GATT_UUID_HID_PROTO_MODE;
+static const uint16_t uuid_report_map = ESP_GATT_UUID_HID_REPORT_MAP;
+static const uint16_t uuid_report = ESP_GATT_UUID_HID_REPORT;
+static const uint16_t uuid_report_ref = ESP_GATT_UUID_RPT_REF_DESCR;
+
+static const uint8_t prop_read = ESP_GATT_CHAR_PROP_BIT_READ;
+static const uint8_t prop_read_notify = ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_NOTIFY;
+static const uint8_t prop_write_nr = ESP_GATT_CHAR_PROP_BIT_WRITE_NR;
+static const uint8_t prop_read_write_nr = ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_WRITE_NR;
+
+static uint8_t bat_level = 100;
+static const uint8_t pnp_id[7] = { 0x02, 0xC0, 0x16, 0xDF, 0x05, 0x00, 0x01 };   // USB VID 0x16C0, PID 0x05DF, version 0x0100
+static const uint8_t hid_info[4] = { 0x11, 0x01, 0x00, 0x03 };   // HID 1.11, no country, remote wake + normally connectable
+static uint8_t proto_mode = 1;   // report protocol
+static const uint8_t ref_kbd[2] = { REPORT_ID_KBD, 1 };   // report ID, input
+static const uint8_t ref_mouse[2] = { REPORT_ID_MOUSE, 1 };
+static const uint8_t ref_consumer[2] = { REPORT_ID_CONSUMER, 1 };
+
+#define ATTR(uuid, perm, max_len, len, value) \
+    { { ESP_GATT_AUTO_RSP }, { ESP_UUID_LEN_16, (uint8_t *)&(uuid), (perm), (max_len), (len), (uint8_t *)(value) } }
+#define CHAR_DECL(prop) ATTR(uuid_char, ESP_GATT_PERM_READ, 1, 1, &(prop))
+#define CCCD            ATTR(uuid_cccd, ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE_ENCRYPTED, 2, 0, NULL)
+
+static const esp_gatts_attr_db_t bas_db[] = {
+    ATTR(uuid_primary, ESP_GATT_PERM_READ, 2, 2, &uuid_bas),
+    CHAR_DECL(prop_read_notify),
+    ATTR(uuid_bat_level, ESP_GATT_PERM_READ, 1, 1, &bat_level),
+    CCCD,
 };
 
-static esp_hid_device_config_t hid_config = {
-    .vendor_id         = 0x16C0,
-    .product_id        = 0x05DF,
-    .version           = 0x0100,
-    .manufacturer_name = "Espressif",
-    .serial_number     = "0001",
-    .report_maps       = report_maps,
-    .report_maps_len   = 1,
+static const esp_gatts_attr_db_t dis_db[] = {
+    ATTR(uuid_primary, ESP_GATT_PERM_READ, 2, 2, &uuid_dis),
+    CHAR_DECL(prop_read),
+    ATTR(uuid_pnp_id, ESP_GATT_PERM_READ, sizeof(pnp_id), sizeof(pnp_id), pnp_id),
 };
 
-static esp_bd_addr_t peer_addr;
+enum {
+    HID_SVC,
+    HID_INFO_CHAR, HID_INFO_VAL,
+    HID_CTRL_CHAR, HID_CTRL_VAL,
+    HID_PROTO_CHAR, HID_PROTO_VAL,
+    HID_MAP_CHAR, HID_MAP_VAL,
+    HID_KBD_CHAR, HID_KBD_VAL, HID_KBD_CCCD, HID_KBD_REF,
+    HID_MOUSE_CHAR, HID_MOUSE_VAL, HID_MOUSE_CCCD, HID_MOUSE_REF,
+    HID_CONSUMER_CHAR, HID_CONSUMER_VAL, HID_CONSUMER_CCCD, HID_CONSUMER_REF,
+    HID_NB,
+};
+
+static const esp_gatts_attr_db_t hid_db[HID_NB] = {
+    [HID_SVC]           = ATTR(uuid_primary, ESP_GATT_PERM_READ_ENCRYPTED, 2, 2, &uuid_hid),
+    [HID_INFO_CHAR]     = CHAR_DECL(prop_read),
+    [HID_INFO_VAL]      = ATTR(uuid_hid_info, ESP_GATT_PERM_READ, sizeof(hid_info), sizeof(hid_info), hid_info),
+    [HID_CTRL_CHAR]     = CHAR_DECL(prop_write_nr),
+    [HID_CTRL_VAL]      = ATTR(uuid_hid_ctrl, ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE, 1, 0, NULL),
+    [HID_PROTO_CHAR]    = CHAR_DECL(prop_read_write_nr),
+    [HID_PROTO_VAL]     = ATTR(uuid_proto_mode, ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE, 1, 1, &proto_mode),
+    [HID_MAP_CHAR]      = CHAR_DECL(prop_read),
+    [HID_MAP_VAL]       = ATTR(uuid_report_map, ESP_GATT_PERM_READ, sizeof(report_map), sizeof(report_map), report_map),
+    [HID_KBD_CHAR]      = CHAR_DECL(prop_read_notify),
+    [HID_KBD_VAL]       = ATTR(uuid_report, ESP_GATT_PERM_READ, 8, 0, NULL),
+    [HID_KBD_CCCD]      = CCCD,
+    [HID_KBD_REF]       = ATTR(uuid_report_ref, ESP_GATT_PERM_READ, 2, 2, ref_kbd),
+    [HID_MOUSE_CHAR]    = CHAR_DECL(prop_read_notify),
+    [HID_MOUSE_VAL]     = ATTR(uuid_report, ESP_GATT_PERM_READ, 4, 0, NULL),
+    [HID_MOUSE_CCCD]    = CCCD,
+    [HID_MOUSE_REF]     = ATTR(uuid_report_ref, ESP_GATT_PERM_READ, 2, 2, ref_mouse),
+    [HID_CONSUMER_CHAR] = CHAR_DECL(prop_read_notify),
+    [HID_CONSUMER_VAL]  = ATTR(uuid_report, ESP_GATT_PERM_READ, 2, 0, NULL),
+    [HID_CONSUMER_CCCD] = CCCD,
+    [HID_CONSUMER_REF]  = ATTR(uuid_report_ref, ESP_GATT_PERM_READ, 2, 2, ref_consumer),
+};
+
+enum { SVC_BAS, SVC_DIS, SVC_HID };   // created in this order, one after the other
+
+// One per connected computer. Reports are sent only once the link is encrypted (paired).
+typedef struct {
+    bool used;
+    bool encrypted;
+    uint16_t conn_id;
+    esp_bd_addr_t addr;
+} link_t;
+
+static const char *device_name;
+static int max_links;
+static esp_gatt_if_t gatt_if;
+static uint16_t hid_handles[HID_NB];
+static portMUX_TYPE links_lock = portMUX_INITIALIZER_UNLOCKED;
+static link_t links[MAX_LINKS];
+static esp_bd_addr_t selected;
 static void mouse_task(void *arg);
 
-// Open to any computer. Advertising stops while one is connected and restarts when it disconnects.
+// Open to any computer. Advertising runs while fewer than max_links computers are connected.
 static void adv_start(void)
 {
     esp_ble_adv_params_t adv_params = {
@@ -72,6 +154,16 @@ static void adv_start(void)
     ESP_ERROR_CHECK_WITHOUT_ABORT(esp_ble_gap_start_advertising(&adv_params));
 }
 
+static link_t *find_link(const esp_bd_addr_t addr)
+{
+    for (int i = 0; i < max_links; i++) {
+        if (links[i].used && memcmp(links[i].addr, addr, sizeof(esp_bd_addr_t)) == 0) {
+            return &links[i];
+        }
+    }
+    return NULL;
+}
+
 static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
 {
     switch (event) {
@@ -79,41 +171,104 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
         esp_ble_gap_security_rsp(param->ble_security.ble_req.bd_addr, true);
         break;
     case ESP_GAP_BLE_UPDATE_CONN_PARAMS_EVT:
-        ESP_LOGI(TAG, "connection interval %.2f ms", param->update_conn_params.conn_int * 1.25);
+        ESP_LOGI(TAG, ESP_BD_ADDR_STR " connection interval %.2f ms",
+                 ESP_BD_ADDR_HEX(param->update_conn_params.bda), param->update_conn_params.conn_int * 1.25);
         break;
-    case ESP_GAP_BLE_AUTH_CMPL_EVT:
-        if (param->ble_security.auth_cmpl.success) {
-            ESP_LOGI(TAG, "paired/encrypted");
-            memcpy(peer_addr, param->ble_security.auth_cmpl.bd_addr, sizeof(peer_addr));
-            // Ask for a short connection interval (7.5-15 ms); the computer may refuse.
-            esp_ble_conn_update_params_t conn = { .min_int = 6, .max_int = 12, .latency = 0, .timeout = 400 };
-            memcpy(conn.bda, peer_addr, sizeof(conn.bda));
-            esp_ble_gap_update_conn_params(&conn);
-        } else {
-            ESP_LOGE(TAG, "pairing failed: 0x%x", param->ble_security.auth_cmpl.fail_reason);
+    case ESP_GAP_BLE_AUTH_CMPL_EVT: {
+        const uint8_t *addr = param->ble_security.auth_cmpl.bd_addr;
+        if (!param->ble_security.auth_cmpl.success) {
+            ESP_LOGE(TAG, ESP_BD_ADDR_STR " pairing failed: 0x%x", ESP_BD_ADDR_HEX(addr), param->ble_security.auth_cmpl.fail_reason);
+            break;
         }
+        portENTER_CRITICAL(&links_lock);
+        link_t *link = find_link(addr);
+        if (link) {
+            link->encrypted = true;
+        }
+        portEXIT_CRITICAL(&links_lock);
+        if (!link) {
+            ESP_LOGW(TAG, ESP_BD_ADDR_STR " paired, but no link has this address", ESP_BD_ADDR_HEX(addr));
+            break;
+        }
+        ESP_LOGI(TAG, ESP_BD_ADDR_STR " paired/encrypted", ESP_BD_ADDR_HEX(addr));
+        // Ask for a short connection interval (7.5-15 ms); the computer may refuse.
+        esp_ble_conn_update_params_t conn = { .min_int = 6, .max_int = 12, .latency = 0, .timeout = 400 };
+        memcpy(conn.bda, addr, sizeof(conn.bda));
+        esp_ble_gap_update_conn_params(&conn);
         break;
+    }
     default:
         break;
     }
 }
 
-static void hidd_event_handler(void *arg, esp_event_base_t base, int32_t id, void *event_data)
+static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param)
 {
-    switch ((esp_hidd_event_t)id) {
-    case ESP_HIDD_START_EVENT:
-        ESP_LOGI(TAG, "advertising as \"%s\"", device_name);
-        adv_start();
+    switch (event) {
+    case ESP_GATTS_REG_EVT:
+        gatt_if = gatts_if;
+        esp_ble_gatts_create_attr_tab(bas_db, gatts_if, sizeof(bas_db) / sizeof(bas_db[0]), SVC_BAS);
         break;
-    case ESP_HIDD_CONNECT_EVENT:
-        ESP_LOGI(TAG, "host connected");
-        connected = true;
+    case ESP_GATTS_CREAT_ATTR_TAB_EVT:
+        if (param->add_attr_tab.status != ESP_GATT_OK) {
+            ESP_LOGE(TAG, "creating service %d failed: 0x%x", param->add_attr_tab.svc_inst_id, param->add_attr_tab.status);
+            break;
+        }
+        if (param->add_attr_tab.svc_inst_id == SVC_BAS) {
+            esp_ble_gatts_create_attr_tab(dis_db, gatts_if, sizeof(dis_db) / sizeof(dis_db[0]), SVC_DIS);
+        } else if (param->add_attr_tab.svc_inst_id == SVC_DIS) {
+            esp_ble_gatts_create_attr_tab(hid_db, gatts_if, HID_NB, SVC_HID);
+        } else {
+            memcpy(hid_handles, param->add_attr_tab.handles, sizeof(hid_handles));
+        }
+        esp_ble_gatts_start_service(param->add_attr_tab.handles[0]);
         break;
-    case ESP_HIDD_DISCONNECT_EVENT:
-        ESP_LOGI(TAG, "host disconnected");
-        connected = false;
-        adv_start();
+    case ESP_GATTS_START_EVT:
+        if (param->start.service_handle == hid_handles[HID_SVC]) {
+            ESP_LOGI(TAG, "advertising as \"%s\", up to %d computers", device_name, max_links);
+            adv_start();
+        }
         break;
+    case ESP_GATTS_CONNECT_EVT: {
+        int n = 1;
+        link_t *link = NULL;
+        portENTER_CRITICAL(&links_lock);
+        for (int i = 0; i < max_links; i++) {
+            if (links[i].used) {
+                n++;
+            } else if (!link) {
+                link = &links[i];
+            }
+        }
+        // A free link exists: advertising stops once max_links computers are connected.
+        *link = (link_t){ .used = true, .conn_id = param->connect.conn_id };
+        memcpy(link->addr, param->connect.remote_bda, sizeof(link->addr));
+        portEXIT_CRITICAL(&links_lock);
+        ESP_LOGI(TAG, ESP_BD_ADDR_STR " connected (%d/%d)", ESP_BD_ADDR_HEX(param->connect.remote_bda), n, max_links);
+        esp_ble_set_encryption(param->connect.remote_bda, ESP_BLE_SEC_ENCRYPT_NO_MITM);
+        if (n < max_links) {
+            adv_start();
+        }
+        break;
+    }
+    case ESP_GATTS_DISCONNECT_EVT: {
+        int n = 0;
+        portENTER_CRITICAL(&links_lock);
+        for (int i = 0; i < max_links; i++) {
+            if (links[i].used) {
+                n++;
+                if (links[i].conn_id == param->disconnect.conn_id) {
+                    links[i].used = false;
+                }
+            }
+        }
+        portEXIT_CRITICAL(&links_lock);
+        ESP_LOGI(TAG, ESP_BD_ADDR_STR " disconnected: 0x%x", ESP_BD_ADDR_HEX(param->disconnect.remote_bda), param->disconnect.reason);
+        if (n == max_links) {
+            adv_start();
+        }
+        break;
+    }
     default:
         break;
     }
@@ -138,7 +293,7 @@ static void gap_init(void)
     };
     esp_ble_adv_data_t adv_data = {
         .include_name     = true,
-        .appearance       = ESP_HID_APPEARANCE_KEYBOARD,
+        .appearance       = ESP_BLE_APPEARANCE_HID_KEYBOARD,
         .service_uuid_len = sizeof(hid_service_uuid128),
         .p_service_uuid   = hid_service_uuid128,
         .flag             = ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT,
@@ -147,12 +302,12 @@ static void gap_init(void)
     ESP_ERROR_CHECK(esp_ble_gap_config_adv_data(&adv_data));
 }
 
-void ble_hid_init(const char *name)
+void ble_hid_init(const char *name, int links_max)
 {
     esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
 
     device_name = name;
-    hid_config.device_name = name;
+    max_links = links_max;
     ESP_ERROR_CHECK(esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT));
     ESP_ERROR_CHECK(esp_bt_controller_init(&bt_cfg));
     ESP_ERROR_CHECK(esp_bt_controller_enable(ESP_BT_MODE_BLE));
@@ -160,16 +315,38 @@ void ble_hid_init(const char *name)
     ESP_ERROR_CHECK(esp_bluedroid_enable());
     ESP_ERROR_CHECK(esp_ble_gap_register_callback(gap_event_handler));
     gap_init();
-    ESP_ERROR_CHECK(esp_ble_gatts_register_callback(esp_hidd_gatts_event_handler));
-    ESP_ERROR_CHECK(esp_hidd_dev_init(&hid_config, ESP_HID_TRANSPORT_BLE, hidd_event_handler, &hid_dev));
+    ESP_ERROR_CHECK(esp_ble_gatts_register_callback(gatts_event_handler));
+    ESP_ERROR_CHECK(esp_ble_gatts_app_register(0));
     xTaskCreate(mouse_task, "ble_mouse", 3072, NULL, 5, NULL);
+}
+
+void ble_hid_select(const uint8_t addr[6])
+{
+    portENTER_CRITICAL(&links_lock);
+    memcpy(selected, addr, sizeof(selected));
+    portEXIT_CRITICAL(&links_lock);
+}
+
+// Sends an input report to the selected computer, if it is connected and paired.
+static void send_report(int handle_idx, const uint8_t *data, uint16_t len)
+{
+    int conn_id = -1;
+
+    portENTER_CRITICAL(&links_lock);
+    for (int i = 0; i < max_links && conn_id < 0; i++) {
+        if (links[i].used && links[i].encrypted && memcmp(links[i].addr, selected, sizeof(selected)) == 0) {
+            conn_id = links[i].conn_id;
+        }
+    }
+    portEXIT_CRITICAL(&links_lock);
+    if (conn_id >= 0) {
+        esp_ble_gatts_send_indicate(gatt_if, conn_id, hid_handles[handle_idx], len, (uint8_t *)data, false);
+    }
 }
 
 void ble_hid_send_keyboard(const uint8_t report[8])
 {
-    if (connected) {
-        esp_hidd_dev_input_set(hid_dev, 0, REPORT_ID_KBD, (uint8_t *)report, 8);
-    }
+    send_report(HID_KBD_VAL, report, 8);
 }
 
 // Movement is accumulated and sent every MOUSE_PERIOD_MS, so reports don't queue up in the
@@ -197,8 +374,8 @@ static void mouse_flush(bool force)
     report[3] = (uint8_t)take(&mouse_wheel);
     portEXIT_CRITICAL(&mouse_lock);
 
-    if ((moved || force) && connected) {
-        esp_hidd_dev_input_set(hid_dev, 0, REPORT_ID_MOUSE, report, sizeof(report));
+    if (moved || force) {
+        send_report(HID_MOUSE_VAL, report, sizeof(report));
     }
 }
 
@@ -229,29 +406,56 @@ void ble_hid_send_consumer(uint16_t usage)
 {
     uint8_t report[2] = { usage & 0xFF, usage >> 8 };
 
-    if (connected) {
-        esp_hidd_dev_input_set(hid_dev, 0, REPORT_ID_CONSUMER, report, sizeof(report));
-    }
+    send_report(HID_CONSUMER_VAL, report, sizeof(report));
 }
 
-bool ble_hid_connected(void)
+static int addr_cmp(const void *a, const void *b)
 {
-    return connected;
+    return memcmp(((const esp_ble_bond_dev_t *)a)->bd_addr, ((const esp_ble_bond_dev_t *)b)->bd_addr, sizeof(esp_bd_addr_t));
+}
+
+int ble_hid_peers(ble_hid_peer_t *peers, int max)
+{
+    int num = esp_ble_get_bond_device_num();
+    esp_ble_bond_dev_t *list = calloc(num > 0 ? num : 1, sizeof(*list));
+    int n = 0;
+
+    if (list && esp_ble_get_bond_device_list(&num, list) == ESP_OK) {
+        qsort(list, num, sizeof(*list), addr_cmp);
+        portENTER_CRITICAL(&links_lock);
+        for (; n < num && n < max; n++) {
+            const link_t *link = find_link(list[n].bd_addr);
+            memcpy(peers[n].addr, list[n].bd_addr, sizeof(peers[n].addr));
+            peers[n].connected = link && link->encrypted;
+        }
+        portEXIT_CRITICAL(&links_lock);
+    }
+    free(list);
+    return n;
 }
 
 void ble_hid_forget(void)
 {
     int num = esp_ble_get_bond_device_num();
     esp_ble_bond_dev_t *list = calloc(num > 0 ? num : 1, sizeof(*list));
+    esp_bd_addr_t connected[MAX_LINKS];
+    int n = 0;
 
-    ESP_LOGI(TAG, "forgetting %d bonded host(s)", num);
+    ESP_LOGI(TAG, "forgetting %d bonded computer(s)", num);
     if (list && esp_ble_get_bond_device_list(&num, list) == ESP_OK) {
         for (int i = 0; i < num; i++) {
             esp_ble_remove_bond_device(list[i].bd_addr);
         }
     }
     free(list);
-    if (connected) {
-        esp_ble_gap_disconnect(peer_addr);
+    portENTER_CRITICAL(&links_lock);
+    for (int i = 0; i < max_links; i++) {
+        if (links[i].used) {
+            memcpy(connected[n++], links[i].addr, sizeof(esp_bd_addr_t));
+        }
+    }
+    portEXIT_CRITICAL(&links_lock);
+    for (int i = 0; i < n; i++) {
+        esp_ble_gap_disconnect(connected[i]);
     }
 }

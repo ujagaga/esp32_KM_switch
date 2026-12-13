@@ -1,22 +1,16 @@
 // Client: USB keyboard + mouse dongle. Receives HID reports from the host over ESP-NOW
-// and replays them to the computer it is plugged into. Same code for ESP32-S2 and ESP32-S3.
+// and replays them to the computer it is plugged into (ESP32-S3).
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "esp_log.h"
 #include "esp_mac.h"
-#include "driver/gpio.h"
 #include "tinyusb.h"
 #include "class/hid/hid_device.h"
 #include "km_link.h"
 
 #define HOST_TIMEOUT_MS 1500
-
-// LED on while this client is the host's selected target.
-#if CONFIG_IDF_TARGET_ESP32S2
-#define PIN_LED 17      // nanoUART-W1 board, active high
-#endif
 
 typedef struct {
     uint8_t type;
@@ -113,12 +107,6 @@ void app_main(void)
     };
     ESP_ERROR_CHECK(tinyusb_driver_install(&tusb_cfg));
 
-#ifdef PIN_LED
-    const gpio_config_t led = { .pin_bit_mask = 1ULL << PIN_LED, .mode = GPIO_MODE_OUTPUT };
-    ESP_ERROR_CHECK(gpio_config(&led));
-    gpio_set_level(PIN_LED, 0);
-#endif
-
     report_queue = xQueueCreate(32, sizeof(report_t));
     km_link_init(KM_ROLE_CLIENT, rx_cb);
 
@@ -129,9 +117,6 @@ void app_main(void)
     report_t r;
     while (true) {
         bool active = xQueueReceive(report_queue, &r, pdMS_TO_TICKS(HOST_TIMEOUT_MS));
-#ifdef PIN_LED
-        gpio_set_level(PIN_LED, active);
-#endif
         if (active) {
             if (r.type == KM_MSG_ALIVE) {
                 continue;   // only resets the timeout; must not wake a suspended computer

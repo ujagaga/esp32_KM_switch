@@ -1,6 +1,6 @@
 // Host: USB host for a keyboard + mouse (through a hub). Forwards their reports to the selected
-// target: the BLE computer, or a client dongle over ESP-NOW. The LCD shows the selection.
-// BOOT short press or Scroll Lock: next online target. BOOT held 3 s: forget BLE bonds and drop the BLE computer.
+// target: one of the BLE computers, or a client dongle over ESP-NOW. The LCD shows the selection.
+// BOOT short press or Scroll Lock: next online target. BOOT held 3 s: forget BLE bonds and drop the BLE computers.
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -26,6 +26,9 @@
 #define ALIVE_PERIOD_MS   500
 #define LONG_PRESS_MS     3000
 #define MAX_CONSUMER_IFS  4
+#define MAX_BLE_LINKS     3   // computers connected over BLE at once
+#define MAX_BLE_PEERS     CONFIG_BT_SMP_MAX_BONDS
+#define MAX_TARGETS       (MAX_BLE_PEERS + MAX_CLIENTS)
 
 typedef struct {
     hid_host_device_handle_t handle;
@@ -51,13 +54,13 @@ typedef struct {
 } consumer_if_t;
 static consumer_if_t consumer_ifs[MAX_CONSUMER_IFS];
 
-// Clients sorted by MAC so the numbering is stable across reboots.
-// Target 0 is the BLE computer (selected_mac all zero), targets 1..n are the clients.
+// Targets: the bonded BLE computers, then the clients, each sorted by address so the numbering
+// is stable across reboots. selected_ble tells which kind selected_mac is.
 static SemaphoreHandle_t clients_lock;
 static client_t clients[MAX_CLIENTS];
 static int client_count;
 static uint8_t selected_mac[6];
-static const uint8_t ble_mac[6];
+static bool selected_ble;
 
 static bool is_online(const client_t *c, TickType_t now)
 {
@@ -69,6 +72,7 @@ static void save_selected(void)
     nvs_handle_t nvs;
     if (nvs_open("km_host", NVS_READWRITE, &nvs) == ESP_OK) {
         nvs_set_blob(nvs, "selected", selected_mac, 6);
+        nvs_set_u8(nvs, "sel_ble", selected_ble);
         nvs_commit(nvs);
         nvs_close(nvs);
     }
@@ -78,9 +82,15 @@ static void load_selected(void)
 {
     nvs_handle_t nvs;
     size_t len = 6;
+    uint8_t ble = 0;
     if (nvs_open("km_host", NVS_READONLY, &nvs) == ESP_OK) {
         nvs_get_blob(nvs, "selected", selected_mac, &len);
+        nvs_get_u8(nvs, "sel_ble", &ble);
         nvs_close(nvs);
+    }
+    selected_ble = ble;
+    if (selected_ble) {
+        ble_hid_select(selected_mac);
     }
 }
 
@@ -90,8 +100,9 @@ static void send_selected(uint8_t type, const void *data, size_t len)
 
     xSemaphoreTake(clients_lock, portMAX_DELAY);
     memcpy(mac, selected_mac, 6);
+    bool ble = selected_ble;
     xSemaphoreGive(clients_lock);
-    if (memcmp(mac, ble_mac, 6) != 0) {
+    if (!ble) {
         km_link_send(mac, type, data, len);
     } else if (type == KM_MSG_KEYBOARD) {
         ble_hid_send_keyboard(data);
@@ -137,24 +148,36 @@ static void rx_cb(const uint8_t mac[6], uint8_t type, const uint8_t *data, size_
 static void select_next(void)
 {
     static const uint8_t zero[8] = { 0 };
+    static ble_hid_peer_t peers[MAX_BLE_PEERS];
     TickType_t now = xTaskGetTickCount();
 
     send_selected(KM_MSG_KEYBOARD, zero, 8);
     send_selected(KM_MSG_MOUSE, zero, 4);
     send_selected(KM_MSG_CONSUMER, zero, 2);
 
+    int ble_count = ble_hid_peers(peers, MAX_BLE_PEERS);
     xSemaphoreTake(clients_lock, portMAX_DELAY);
-    int targets = client_count + 1;
-    int cur = 0;
-    for (int i = 0; i < client_count; i++) {
-        if (memcmp(clients[i].mac, selected_mac, 6) == 0) {
-            cur = i + 1;
+    int targets = ble_count + client_count;
+    int cur = -1;
+    for (int i = 0; i < ble_count; i++) {
+        if (selected_ble && memcmp(peers[i].addr, selected_mac, 6) == 0) {
+            cur = i;
         }
     }
-    for (int n = 1; n < targets; n++) {
+    for (int i = 0; i < client_count; i++) {
+        if (!selected_ble && memcmp(clients[i].mac, selected_mac, 6) == 0) {
+            cur = ble_count + i;
+        }
+    }
+    for (int n = 1; n <= targets; n++) {
         int t = (cur + n) % targets;
-        if (t == 0 ? ble_hid_connected() : is_online(&clients[t - 1], now)) {
-            memcpy(selected_mac, t == 0 ? ble_mac : clients[t - 1].mac, 6);
+        bool ble = t < ble_count;
+        if (ble ? peers[t].connected : is_online(&clients[t - ble_count], now)) {
+            memcpy(selected_mac, ble ? peers[t].addr : clients[t - ble_count].mac, 6);
+            selected_ble = ble;
+            if (ble) {
+                ble_hid_select(selected_mac);
+            }
             ESP_LOGI(TAG, "selected target %d", t + 1);
             save_selected();
             break;
@@ -163,21 +186,34 @@ static void select_next(void)
     xSemaphoreGive(clients_lock);
 }
 
-static void refresh_display(void)
+// Returns the selected target's index, or -1 if the selection is none of the known targets.
+static int refresh_display(void)
 {
-    static display_client_t shown[MAX_CLIENTS + 1];
+    static display_client_t shown[MAX_TARGETS];
     static int shown_count = -1, shown_sel = -2;
-    display_client_t list[MAX_CLIENTS + 1] = { { .chip = DISPLAY_CHIP_BLE, .online = ble_hid_connected() } };
+    static display_client_t list[MAX_TARGETS];
+    static ble_hid_peer_t peers[MAX_BLE_PEERS];
     TickType_t now = xTaskGetTickCount();
-    int sel = 0;
+    int sel = -1;
 
+    int ble_count = ble_hid_peers(peers, MAX_BLE_PEERS);
+    memset(list, 0, sizeof(list));
     xSemaphoreTake(clients_lock, portMAX_DELAY);
-    int count = client_count + 1;
-    for (int i = 1; i < count; i++) {
-        memcpy(list[i].mac, clients[i - 1].mac, 6);
-        list[i].chip = clients[i - 1].chip;
-        list[i].online = is_online(&clients[i - 1], now);
-        if (memcmp(clients[i - 1].mac, selected_mac, 6) == 0) {
+    for (int i = 0; i < ble_count; i++) {
+        memcpy(list[i].mac, peers[i].addr, 6);
+        list[i].chip = DISPLAY_CHIP_BLE;
+        list[i].online = peers[i].connected;
+        if (selected_ble && memcmp(peers[i].addr, selected_mac, 6) == 0) {
+            sel = i;
+        }
+    }
+    int count = ble_count + client_count;
+    for (int i = ble_count; i < count; i++) {
+        const client_t *c = &clients[i - ble_count];
+        memcpy(list[i].mac, c->mac, 6);
+        list[i].chip = c->chip;
+        list[i].online = is_online(c, now);
+        if (!selected_ble && memcmp(c->mac, selected_mac, 6) == 0) {
             sel = i;
         }
     }
@@ -189,6 +225,7 @@ static void refresh_display(void)
         shown_count = count;
         shown_sel = sel;
     }
+    return sel;
 }
 
 // BOOT button, keep-alive to the selected client, display refresh.
@@ -220,7 +257,10 @@ static void control_task(void *arg)
         if (now - last_alive >= pdMS_TO_TICKS(ALIVE_PERIOD_MS)) {
             last_alive = now;
             send_selected(KM_MSG_ALIVE, NULL, 0);
-            refresh_display();
+            // Nothing selected (first start, or its BLE bond was removed): take the first online target.
+            if (refresh_display() < 0) {
+                select_next();
+            }
         }
         vTaskDelay(pdMS_TO_TICKS(30));   // also debounces the button
     }
@@ -414,7 +454,7 @@ void app_main(void)
     display_init();
     km_link_init(KM_ROLE_HOST, rx_cb);   // also initialises NVS, needed for BLE bonds
     load_selected();
-    ble_hid_init("ESP32 KM Switch");
+    ble_hid_init("ESP32 KM Switch", MAX_BLE_LINKS);
     xTaskCreate(control_task, "control", 4096, NULL, 4, NULL);
 
     hid_device_queue = xQueueCreate(10, sizeof(hid_device_event_t));
