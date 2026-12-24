@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Shared by tools/build_host_usb.sh, tools/build_client_s3_usb.sh, tools/build_client_s2_usb.sh.
+# Shared by the tools/build_*.sh scripts.
 #
 #   tools/fw_build.sh <firmware dir> [upload]
 #
@@ -42,7 +42,7 @@ idf.py build
 
 if [ "$ACTION" = "upload" ]; then
   # The firmware takes the USB port, so the board must be put in download mode by hand
-  # (hold BOOT, press RST). An auto-reset would kick the ESP32-S2 ROM out of it.
+  # (hold BOOT, press RST).
   (cd build && python -m esptool -p "$PORT" -b 460800 --before no_reset --after no_reset write_flash @flash_args)
   echo "Flashed. Press RST to start the firmware."
 fi
