@@ -16,7 +16,7 @@
 #define PIN_DC      41
 #define PIN_RST     39
 #define PIN_BL      48
-#define BL_DUTY_PCT 50      // backlight brightness; kept at 50% or less so the board does not overheat
+#define BL_DUTY_PCT 30      // backlight brightness; kept at 50% or less so the board does not overheat
 #define LCD_W       172
 #define LCD_H       320
 #define LCD_X_GAP   34      // 172-column panel sits in the middle of the ST7789's 240 columns
